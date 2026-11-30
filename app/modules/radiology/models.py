@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, Numeric, String, Text, func
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, JSON, Numeric, String, Text, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -33,6 +33,9 @@ class RadiologyFinding(Base):
     """Persisted DICOM findings job + report."""
 
     __tablename__ = "radiology_findings"
+    __table_args__ = (
+        Index("ix_radiology_findings_facility_id_id", "facility_id", "id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -41,6 +44,9 @@ class RadiologyFinding(Base):
     )
     # Frontend-supplied on analyze upload; not derived from DICOM.
     case_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    # From analyze JWT facilityId only — never from Form / DICOM / raw headers.
+    # Nullable for legacy rows; new enqueue always sets it. Unscoped rows denied on poll.
+    facility_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     source_file: Mapped[str | None] = mapped_column(String(512), nullable=True)
     modality: Mapped[str | None] = mapped_column(String(64), nullable=True)
     status: Mapped[str] = mapped_column(

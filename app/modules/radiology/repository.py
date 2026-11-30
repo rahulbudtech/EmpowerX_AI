@@ -58,12 +58,14 @@ def create_queued_finding(
     finding_id: uuid.UUID,
     provider: str,
     case_id: str | None = None,
+    facility_id: str | None = None,
     source_file: str | None = None,
 ) -> RadiologyFinding:
     """Insert a job row in ``queued`` state (report null until worker finishes)."""
     row = RadiologyFinding(
         id=finding_id,
         case_id=case_id,
+        facility_id=facility_id,
         source_file=source_file,
         modality=None,
         status=FindingsStatus.QUEUED,
@@ -170,6 +172,26 @@ def save_completed_finding(
 def get_finding_by_id(db: Session, finding_id: uuid.UUID) -> RadiologyFinding | None:
     """Fetch one findings row by primary key."""
     return db.get(RadiologyFinding, finding_id)
+
+
+def get_finding_by_id_for_facility(
+    db: Session,
+    finding_id: uuid.UUID,
+    *,
+    facility_id: str,
+) -> RadiologyFinding | None:
+    """
+    Fetch one findings row scoped to a facility.
+
+    Missing row, legacy unscoped row (null facility_id), or facility mismatch
+    all return ``None`` (API maps to non-enumerating 404).
+    """
+    row = get_finding_by_id(db, finding_id)
+    if row is None:
+        return None
+    if not row.facility_id or row.facility_id != facility_id:
+        return None
+    return row
 
 
 def get_token_usage_by_finding_id(

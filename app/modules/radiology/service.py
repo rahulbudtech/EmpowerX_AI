@@ -40,7 +40,7 @@ from app.modules.radiology.llm_settings import (
 from app.modules.radiology.repository import (
     accumulate_token_usage,
     create_queued_finding,
-    get_finding_by_id,
+    get_finding_by_id_for_facility,
     mark_finding_completed,
     mark_finding_failed,
     mark_finding_processing,
@@ -211,11 +211,20 @@ def _require_case_id(case_id: str | None) -> str:
     return value
 
 
+def _require_facility_id(facility_id: str | None) -> str:
+    """Normalize JWT facilityId; blank is rejected (never take from Form/DICOM)."""
+    value = (facility_id or "").strip()
+    if not value:
+        raise RadiologyServiceError("facility_id is required from the access token.")
+    return value
+
+
 def enqueue_dicom_analyze(
     data: bytes,
     *,
     db: Session,
     case_id: str,
+    facility_id: str,
     filename: str | None = None,
     settings: Settings | None = None,
 ) -> DicomAnalyzeQueuedResponse:
@@ -224,9 +233,11 @@ def enqueue_dicom_analyze(
 
     Prefer ``enqueue_dicom_batch`` from the API (applies count/size limits).
     ``case_id`` must come from the frontend (never from DICOM).
+    ``facility_id`` must come from the verified JWT (never from Form/DICOM).
     """
     cfg = settings or get_settings()
     normalized_case_id = _require_case_id(case_id)
+    normalized_facility_id = _require_facility_id(facility_id)
     max_bytes = cfg.max_dicom_file_size_mb * 1024 * 1024
     _validate_one_dicom_upload(
         UploadFilePayload(data=data, filename=filename),
@@ -245,6 +256,7 @@ def enqueue_dicom_analyze(
         # model that actually produced the report (primary or fallback).
         provider=selection.primary_model,
         case_id=normalized_case_id,
+        facility_id=normalized_facility_id,
         source_file=source_name,
     )
 
@@ -271,15 +283,18 @@ def enqueue_dicom_batch(
     *,
     db: Session,
     case_id: str,
+    facility_id: str,
     settings: Settings | None = None,
 ) -> DicomAnalyzeBatchQueuedResponse:
     """
     API entry: validate 1-3 DICOMs (max 10 MB each) → enqueue one Celery job per file.
 
     ``case_id`` is required from the frontend and applied to every job in the batch.
+    ``facility_id`` is required from the JWT and applied to every job in the batch.
     """
     cfg = settings or get_settings()
     normalized_case_id = _require_case_id(case_id)
+    normalized_facility_id = _require_facility_id(facility_id)
     _validate_upload_batch(files, settings=cfg)
 
     jobs = [
@@ -288,6 +303,7 @@ def enqueue_dicom_batch(
             db=db,
             filename=item.filename,
             case_id=normalized_case_id,
+            facility_id=normalized_facility_id,
             settings=cfg,
         )
         for item in files
@@ -399,9 +415,26 @@ def process_queued_dicom(
         raise TransientPipelineError(str(exc)) from exc
 
 
-def get_findings(db: Session, finding_id: uuid.UUID) -> FindingsDetailResponse:
-    """Load a findings job row for the API (report may be null while in progress)."""
-    row = get_finding_by_id(db, finding_id)
+def get_findings(
+    db: Session,
+    finding_id: uuid.UUID,
+    *,
+    facility_id: str,
+) -> FindingsDetailResponse:
+    """
+    Load a findings job for the API, scoped to the caller's facility.
+
+    Wrong facility, missing row, or legacy unscoped row → FindingNotFoundError (404).
+    """
+    scoped_facility_id = (facility_id or "").strip()
+    if not scoped_facility_id:
+        raise FindingNotFoundError(f"Findings not found: {finding_id}")
+
+    row = get_finding_by_id_for_facility(
+        db,
+        finding_id,
+        facility_id=scoped_facility_id,
+    )
     if row is None:
         raise FindingNotFoundError(f"Findings not found: {finding_id}")
 

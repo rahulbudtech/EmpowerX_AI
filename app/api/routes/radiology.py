@@ -8,7 +8,12 @@ import uuid
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import require_analyze_caller, require_service_api_key_optional_user
+from app.api.deps import (
+    require_analyze_caller,
+    require_findings_poll_caller,
+    require_llm_settings_reader,
+    require_llm_settings_writer,
+)
 from app.core.config import get_settings
 from app.infrastructure.database import get_db
 from app.modules.auth.schemas import AccessTokenClaims
@@ -90,7 +95,13 @@ async def analyze_dicom(
             await upload.close()
 
     try:
-        return enqueue_dicom_batch(payloads, db=db, case_id=case_id)
+        # facility_id from verified JWT only — never from Form / DICOM.
+        return enqueue_dicom_batch(
+            payloads,
+            db=db,
+            case_id=case_id,
+            facility_id=caller.facility_id or "",
+        )
     except InvalidUploadError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -111,11 +122,15 @@ async def analyze_dicom(
 def read_findings(
     finding_id: uuid.UUID,
     db: Session = Depends(get_db),
-    _caller: AccessTokenClaims | None = Depends(require_service_api_key_optional_user),
+    caller: AccessTokenClaims = Depends(require_findings_poll_caller),
 ) -> FindingsDetailResponse:
-    """Poll until status is completed or failed. Node worker: X-API-Key only."""
+    """Poll until status is completed or failed. Hub: X-API-Key + facility JWT."""
     try:
-        return get_findings(db, finding_id)
+        return get_findings(
+            db,
+            finding_id,
+            facility_id=caller.facility_id or "",
+        )
     except FindingNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -130,7 +145,7 @@ def read_findings(
 )
 def read_llm_settings(
     db: Session = Depends(get_db),
-    _caller: AccessTokenClaims = Depends(require_analyze_caller),
+    _caller: AccessTokenClaims = Depends(require_llm_settings_reader),
 ) -> LlmSettingsResponse:
     """DB selection when saved; otherwise env defaults. Includes dropdown options."""
     return get_llm_settings(db)
@@ -144,13 +159,23 @@ def read_llm_settings(
 def write_llm_settings(
     body: LlmSettingsUpdateRequest,
     db: Session = Depends(get_db),
-    _caller: AccessTokenClaims = Depends(require_analyze_caller),
+    caller: AccessTokenClaims = Depends(require_llm_settings_writer),
 ) -> LlmSettingsResponse:
-    """Persist singleton settings; subsequent analyze jobs use this until changed."""
+    """Persist singleton settings; Super Admin (admin_access) only."""
     try:
-        return update_llm_settings(db, body)
+        result = update_llm_settings(db, body)
     except InvalidLlmSettingsError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+
+    fallback_model = body.fallback.model if body.fallback is not None else None
+    logger.info(
+        "llm settings updated user_id=%s type=%s primary_model=%s fallback_model=%s",
+        caller.user_id,
+        caller.type,
+        body.primary.model,
+        fallback_model,
+    )
+    return result

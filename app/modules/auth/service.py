@@ -18,6 +18,9 @@ from app.core.config import Settings, get_settings
 from app.modules.auth.constants import (
     ALL_ACCESS_TOKEN_TYPES,
     ANALYZE_ALLOWED_TOKEN_TYPES,
+    FINDINGS_POLL_ALLOWED_TOKEN_TYPES,
+    LLM_SETTINGS_READ_TOKEN_TYPES,
+    LLM_SETTINGS_WRITE_TOKEN_TYPES,
 )
 from app.modules.auth.schemas import AccessTokenClaims
 
@@ -110,3 +113,62 @@ def require_analyze_access_token(
     if not claims.facility_id:
         raise AuthError("Access token missing facilityId")
     return claims
+
+
+def require_findings_poll_access_token(
+    token: str | None,
+    *,
+    settings: Settings | None = None,
+) -> AccessTokenClaims:
+    """
+    User JWT required for findings poll (Hub forwards end-user or facility-scoped JWT).
+
+    Allowed types: ``technician_access``, ``facility_access`` with ``facilityId``.
+    """
+    if not token:
+        raise AuthError("Authorization Bearer access token is required")
+
+    claims = decode_access_token(
+        token,
+        settings=settings,
+        allowed_types=FINDINGS_POLL_ALLOWED_TOKEN_TYPES,
+    )
+    if not claims.facility_id:
+        raise AuthError("Access token missing facilityId")
+    return claims
+
+
+def require_llm_settings_read_token(
+    token: str | None,
+    *,
+    settings: Settings | None = None,
+) -> AccessTokenClaims:
+    """
+    JWT for GET /radiology/llm-settings.
+
+    Allowed: ``technician_access``, ``facility_access``, ``admin_access``.
+    """
+    if not token:
+        raise AuthError("Authorization Bearer access token is required")
+    return decode_access_token(
+        token,
+        settings=settings,
+        allowed_types=LLM_SETTINGS_READ_TOKEN_TYPES,
+    )
+
+
+def require_llm_settings_write_token(
+    token: str | None,
+    *,
+    settings: Settings | None = None,
+) -> AccessTokenClaims:
+    """
+    JWT for PUT /radiology/llm-settings — ``admin_access`` only.
+    """
+    if not token:
+        raise AuthError("Authorization Bearer access token is required")
+    return decode_access_token(
+        token,
+        settings=settings,
+        allowed_types=LLM_SETTINGS_WRITE_TOKEN_TYPES,
+    )

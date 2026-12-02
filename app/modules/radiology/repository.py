@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.modules.radiology.models import (
@@ -20,6 +20,13 @@ from app.modules.radiology.models import (
     RadiologyTokenUsage,
 )
 from app.modules.radiology.schemas import LlmTokenUsage, RadiologyReport
+
+_TERMINAL_STATUSES = frozenset(
+    {
+        FindingsStatus.COMPLETED,
+        FindingsStatus.FAILED,
+    }
+)
 
 
 def _as_int(value: int | None) -> int:
@@ -47,11 +54,6 @@ def _elapsed_seconds_since(started_at: datetime) -> int:
     return max(0, int(round((end - start).total_seconds())))
 
 
-def _set_processing_duration(row: RadiologyFinding) -> None:
-    """Stamp end-to-end duration when a job reaches a terminal status."""
-    row.processing_duration_seconds = _elapsed_seconds_since(row.created_at)
-
-
 def create_queued_finding(
     db: Session,
     *,
@@ -60,8 +62,14 @@ def create_queued_finding(
     case_id: str | None = None,
     facility_id: str | None = None,
     source_file: str | None = None,
+    commit: bool = True,
 ) -> RadiologyFinding:
-    """Insert a job row in ``queued`` state (report null until worker finishes)."""
+    """
+    Insert a job row in ``queued`` state (report null until worker finishes).
+
+    When ``commit=False``, the caller must commit (batch enqueue uses one
+    transaction for all files in the request).
+    """
     row = RadiologyFinding(
         id=finding_id,
         case_id=case_id,
@@ -74,20 +82,45 @@ def create_queued_finding(
         error_message=None,
     )
     db.add(row)
-    db.commit()
-    db.refresh(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
+    else:
+        db.flush()
     return row
 
 
 def mark_finding_processing(db: Session, finding_id: uuid.UUID) -> RadiologyFinding | None:
+    """
+    Atomically claim ``queued`` → ``processing``.
+
+    - Claimed from queued → return processing row.
+    - Already ``processing`` → return row (Celery retry; concurrency is 1).
+    - Missing or already terminal (``completed`` / ``failed``) → ``None``
+      (caller must no-op; never rewrite a terminal report).
+    """
+    claimed = db.execute(
+        update(RadiologyFinding)
+        .where(
+            RadiologyFinding.id == finding_id,
+            RadiologyFinding.status == FindingsStatus.QUEUED,
+        )
+        .values(
+            status=FindingsStatus.PROCESSING,
+            error_message=None,
+            updated_at=datetime.now(timezone.utc),
+        )
+    )
+    db.commit()
+    if claimed.rowcount == 1:
+        return get_finding_by_id(db, finding_id)
+
     row = get_finding_by_id(db, finding_id)
     if row is None:
         return None
-    row.status = FindingsStatus.PROCESSING
-    row.error_message = None
-    db.commit()
-    db.refresh(row)
-    return row
+    if row.status == FindingsStatus.PROCESSING:
+        return row
+    return None
 
 
 def mark_finding_completed(
@@ -102,29 +135,50 @@ def mark_finding_completed(
     preprocess_image_url: str | None = None,
     provider: str | None = None,
 ) -> RadiologyFinding | None:
+    """
+    Persist report only when status is still ``processing``.
+
+    Duplicate delivery after success is a no-op (does not overwrite report /
+    ``edited_report``). Returns ``None`` when the row was not updated.
+    """
     row = get_finding_by_id(db, finding_id)
     if row is None:
         return None
-    row.status = FindingsStatus.COMPLETED
-    row.report = report.to_storage_dict()
-    row.error_message = None
-    _set_processing_duration(row)
+    if row.status != FindingsStatus.PROCESSING:
+        return None
+
+    values: dict = {
+        "status": FindingsStatus.COMPLETED,
+        "report": report.to_storage_dict(),
+        "error_message": None,
+        "processing_duration_seconds": _elapsed_seconds_since(row.created_at),
+        "updated_at": datetime.now(timezone.utc),
+    }
     if modality is not None:
-        row.modality = modality
+        values["modality"] = modality
     if case_id is not None:
-        row.case_id = case_id
+        values["case_id"] = case_id
     if source_file is not None:
-        row.source_file = source_file
+        values["source_file"] = source_file
     if preprocess_metadata is not None:
-        row.preprocess_metadata = preprocess_metadata
+        values["preprocess_metadata"] = preprocess_metadata
     if preprocess_image_url is not None:
-        row.preprocess_image_url = preprocess_image_url
-    # Actual model that produced the report (primary or fallback).
+        values["preprocess_image_url"] = preprocess_image_url
     if provider is not None:
-        row.provider = provider[:64]
+        values["provider"] = provider[:64]
+
+    result = db.execute(
+        update(RadiologyFinding)
+        .where(
+            RadiologyFinding.id == finding_id,
+            RadiologyFinding.status == FindingsStatus.PROCESSING,
+        )
+        .values(**values)
+    )
     db.commit()
-    db.refresh(row)
-    return row
+    if result.rowcount != 1:
+        return None
+    return get_finding_by_id(db, finding_id)
 
 
 def mark_finding_failed(
@@ -133,15 +187,36 @@ def mark_finding_failed(
     *,
     error_message: str,
 ) -> RadiologyFinding | None:
+    """
+    Mark failed only from ``queued`` / ``processing``.
+
+    Never overwrites an already ``completed`` report.
+    """
     row = get_finding_by_id(db, finding_id)
     if row is None:
         return None
-    row.status = FindingsStatus.FAILED
-    row.error_message = error_message[:4000]
-    _set_processing_duration(row)
+    if row.status in _TERMINAL_STATUSES:
+        return None
+
+    result = db.execute(
+        update(RadiologyFinding)
+        .where(
+            RadiologyFinding.id == finding_id,
+            RadiologyFinding.status.in_(
+                (FindingsStatus.QUEUED, FindingsStatus.PROCESSING)
+            ),
+        )
+        .values(
+            status=FindingsStatus.FAILED,
+            error_message=error_message[:4000],
+            processing_duration_seconds=_elapsed_seconds_since(row.created_at),
+            updated_at=datetime.now(timezone.utc),
+        )
+    )
     db.commit()
-    db.refresh(row)
-    return row
+    if result.rowcount != 1:
+        return None
+    return get_finding_by_id(db, finding_id)
 
 
 def save_completed_finding(

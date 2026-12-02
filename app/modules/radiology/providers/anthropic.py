@@ -59,15 +59,20 @@ def call_findings(
     system_prompt: str,
     user_text: str,
     image: Image.Image,
+    timeout_seconds: float = 120.0,
 ) -> tuple[str, LlmTokenUsage]:
     """
     Call Anthropic Messages API with system + text + image.
 
     Returns ``(response_text, token_usage)``.
+    ``timeout_seconds`` is the SDK HTTP timeout (seconds).
     """
     import anthropic
 
-    client = anthropic.Anthropic(api_key=api_key)
+    client = anthropic.Anthropic(
+        api_key=api_key,
+        timeout=max(1.0, float(timeout_seconds)),
+    )
     usage = LlmTokenUsage(llm_model=model)
     b64 = _image_to_base64_png(image)
 

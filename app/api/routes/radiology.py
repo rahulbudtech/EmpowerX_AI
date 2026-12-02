@@ -23,6 +23,10 @@ from app.modules.radiology.schemas import (
     LlmSettingsResponse,
     LlmSettingsUpdateRequest,
 )
+from app.modules.radiology.admission import (
+    CapacityExceededError,
+    RateLimitExceededError,
+)
 from app.modules.radiology.service import (
     FindingNotFoundError,
     InvalidLlmSettingsError,
@@ -102,6 +106,17 @@ async def analyze_dicom(
             case_id=case_id,
             facility_id=caller.facility_id or "",
         )
+    except RateLimitExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from exc
+    except CapacityExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
     except InvalidUploadError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

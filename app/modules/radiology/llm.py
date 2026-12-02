@@ -233,6 +233,7 @@ def _invoke_one(
         system_prompt=system_prompt,
         user_text=user_text,
         image=image,
+        timeout_seconds=settings.llm_http_timeout_seconds,
     )
     try:
         report = parse_radiology_report(raw)

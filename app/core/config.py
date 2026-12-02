@@ -125,6 +125,42 @@ class Settings(BaseSettings):
     max_dicom_files_per_request: int = Field(default=3, alias="MAX_DICOM_FILES_PER_REQUEST")
     max_dicom_file_size_mb: int = Field(default=10, alias="MAX_DICOM_FILE_SIZE_MB")
 
+    # Per-attempt HTTP timeout for Gemini / Anthropic findings calls.
+    # Celery soft/hard limits remain the worker backstop.
+    llm_http_timeout_seconds: float = Field(
+        default=120.0,
+        alias="LLM_HTTP_TIMEOUT_SECONDS",
+        description="Provider HTTP timeout in seconds (default 120)",
+    )
+
+    # --- Analyze admission (rate limit + backpressure) ---
+    # Placeholder thresholds — tune from staging Hub volume (not clinical constants).
+    analyze_rate_limit_per_facility: int = Field(
+        default=30,
+        alias="ANALYZE_RATE_LIMIT_PER_FACILITY",
+        description="Max analyze files per facility per window (0 disables)",
+    )
+    analyze_rate_limit_window_seconds: int = Field(
+        default=3600,
+        alias="ANALYZE_RATE_LIMIT_WINDOW_SECONDS",
+        description="Rate-limit window in seconds",
+    )
+    radiology_queue_max_depth: int = Field(
+        default=100,
+        alias="RADIOLOGY_QUEUE_MAX_DEPTH",
+        description="Reject new analyze when radiology queue LLEN >= this (0 disables)",
+    )
+    radiology_min_free_disk_mb: int = Field(
+        default=512,
+        alias="RADIOLOGY_MIN_FREE_DISK_MB",
+        description="Reject new analyze when free disk on UPLOAD_DIR below this (0 disables)",
+    )
+    radiology_celery_queue_name: str = Field(
+        default="radiology",
+        alias="RADIOLOGY_CELERY_QUEUE_NAME",
+        description="Celery Redis list key used for queue depth checks",
+    )
+
     # --- Auth (EmpowerX Node → AI; names must match Node .env) ---
     ai_service_key: str | None = Field(
         default=None,

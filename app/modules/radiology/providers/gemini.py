@@ -50,16 +50,22 @@ def call_findings(
     system_prompt: str,
     user_text: str,
     image: Image.Image,
+    timeout_seconds: float = 120.0,
 ) -> tuple[str, LlmTokenUsage]:
     """
     Call Gemini with system instruction + text + image.
 
     Returns ``(response_text, token_usage)``.
+    ``timeout_seconds`` maps to google-genai HttpOptions timeout (milliseconds).
     """
     from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=api_key)
+    timeout_ms = max(1, int(timeout_seconds * 1000))
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=timeout_ms),
+    )
     contents = [user_text, image]
     usage = LlmTokenUsage(llm_model=model)
 

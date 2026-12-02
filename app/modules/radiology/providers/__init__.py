@@ -48,6 +48,7 @@ def call_provider(
     system_prompt: str,
     user_text: str,
     image: Image.Image,
+    timeout_seconds: float = 120.0,
 ) -> tuple[str, LlmTokenUsage]:
     """Dispatch a findings call to the named provider."""
     canonical = normalize_provider(provider)
@@ -59,6 +60,7 @@ def call_provider(
         system_prompt=system_prompt,
         user_text=user_text,
         image=image,
+        timeout_seconds=timeout_seconds,
     )
 
 

@@ -16,6 +16,7 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
+from app.modules.radiology.admission import assert_analyze_admitted
 from app.modules.radiology.exposure_quality import fuse_exposure_quality
 from app.modules.radiology.llm import (
     FindingsLLMError,
@@ -37,9 +38,11 @@ from app.modules.radiology.llm_settings import (
     to_settings_response,
     validate_settings_update,
 )
+from app.modules.radiology.models import FindingsStatus
 from app.modules.radiology.repository import (
     accumulate_token_usage,
     create_queued_finding,
+    get_finding_by_id,
     get_finding_by_id_for_facility,
     mark_finding_completed,
     mark_finding_failed,
@@ -231,51 +234,18 @@ def enqueue_dicom_analyze(
     """
     Stage one DICOM, create ``queued`` row, push Celery task.
 
-    Prefer ``enqueue_dicom_batch`` from the API (applies count/size limits).
+    Prefer ``enqueue_dicom_batch`` from the API (applies count/size limits +
+    single-transaction batch admit). Scripts may call this for a single file.
     ``case_id`` must come from the frontend (never from DICOM).
     ``facility_id`` must come from the verified JWT (never from Form/DICOM).
     """
-    cfg = settings or get_settings()
-    normalized_case_id = _require_case_id(case_id)
-    normalized_facility_id = _require_facility_id(facility_id)
-    max_bytes = cfg.max_dicom_file_size_mb * 1024 * 1024
-    _validate_one_dicom_upload(
-        UploadFilePayload(data=data, filename=filename),
-        max_bytes=max_bytes,
-    )
-
-    source_name = filename or "upload.dcm"
-    finding_id = uuid.uuid4()
-    file_path = save_upload_bytes(data, finding_id=finding_id, filename=source_name)
-
-    selection = resolve_llm_selection(db, settings=cfg)
-    row = create_queued_finding(
-        db,
-        finding_id=finding_id,
-        # Planned primary model at enqueue; completed jobs overwrite with the
-        # model that actually produced the report (primary or fallback).
-        provider=selection.primary_model,
-        case_id=normalized_case_id,
-        facility_id=normalized_facility_id,
-        source_file=source_name,
-    )
-
-    # Late import avoids circular import at module load (celery → tasks → service).
-    from app.workers.tasks.radiology_tasks import analyze_dicom_task
-
-    analyze_dicom_task.delay(str(row.id), str(file_path))
-    logger.info(
-        "Enqueued radiology.analyze_dicom finding_id=%s",
-        row.id,
-    )
-
-    return DicomAnalyzeQueuedResponse(
-        id=row.id,
-        case_id=row.case_id,
-        source_file=row.source_file,
-        provider=row.provider,
-        status=row.status,
-    )
+    return enqueue_dicom_batch(
+        [UploadFilePayload(data=data, filename=filename)],
+        db=db,
+        case_id=case_id,
+        facility_id=facility_id,
+        settings=settings,
+    ).jobs[0]
 
 
 def enqueue_dicom_batch(
@@ -287,27 +257,79 @@ def enqueue_dicom_batch(
     settings: Settings | None = None,
 ) -> DicomAnalyzeBatchQueuedResponse:
     """
-    API entry: validate 1-3 DICOMs (max 10 MB each) → enqueue one Celery job per file.
+    API entry: validate → admit → stage files → one DB commit → Celery delay.
 
     ``case_id`` is required from the frontend and applied to every job in the batch.
     ``facility_id`` is required from the JWT and applied to every job in the batch.
+
+    No outbox: if Celery publish fails after commit, rows remain ``queued`` for
+    operational recovery (Task 16 slim — validate + single transaction only).
     """
     cfg = settings or get_settings()
     normalized_case_id = _require_case_id(case_id)
     normalized_facility_id = _require_facility_id(facility_id)
     _validate_upload_batch(files, settings=cfg)
 
-    jobs = [
-        enqueue_dicom_analyze(
+    # Tasks 06/07 — before any file write / DB / Celery side effects.
+    assert_analyze_admitted(
+        facility_id=normalized_facility_id,
+        file_count=len(files),
+        settings=cfg,
+    )
+
+    selection = resolve_llm_selection(db, settings=cfg)
+    staged: list[tuple[uuid.UUID, Path, str]] = []
+    for item in files:
+        finding_id = uuid.uuid4()
+        source_name = item.filename or "upload.dcm"
+        file_path = save_upload_bytes(
             item.data,
-            db=db,
-            filename=item.filename,
-            case_id=normalized_case_id,
-            facility_id=normalized_facility_id,
+            finding_id=finding_id,
+            filename=source_name,
             settings=cfg,
         )
-        for item in files
-    ]
+        staged.append((finding_id, file_path, source_name))
+
+    # Task 16 — one transaction for all queued rows in the batch.
+    rows: list[tuple[object, Path]] = []
+    try:
+        for finding_id, file_path, source_name in staged:
+            row = create_queued_finding(
+                db,
+                finding_id=finding_id,
+                provider=selection.primary_model,
+                case_id=normalized_case_id,
+                facility_id=normalized_facility_id,
+                source_file=source_name,
+                commit=False,
+            )
+            rows.append((row, file_path))
+        db.commit()
+        for row, _path in rows:
+            db.refresh(row)
+    except Exception:
+        db.rollback()
+        raise
+
+    # Late import avoids circular import at module load (celery → tasks → service).
+    from app.workers.tasks.radiology_tasks import analyze_dicom_task
+
+    jobs: list[DicomAnalyzeQueuedResponse] = []
+    for row, file_path in rows:
+        analyze_dicom_task.delay(str(row.id), str(file_path))
+        logger.info(
+            "Enqueued radiology.analyze_dicom finding_id=%s",
+            row.id,
+        )
+        jobs.append(
+            DicomAnalyzeQueuedResponse(
+                id=row.id,
+                case_id=row.case_id,
+                source_file=row.source_file,
+                provider=row.provider,
+                status=row.status,
+            )
+        )
     return DicomAnalyzeBatchQueuedResponse(jobs=jobs)
 
 
@@ -335,6 +357,18 @@ def process_queued_dicom(
 
     row = mark_finding_processing(db, finding_id)
     if row is None:
+        existing = get_finding_by_id(db, finding_id)
+        if existing is not None and existing.status in (
+            FindingsStatus.COMPLETED,
+            FindingsStatus.FAILED,
+        ):
+            # Duplicate Celery delivery after terminal state — leave report alone.
+            logger.info(
+                "Skipping duplicate worker run finding_id=%s status=%s",
+                finding_id,
+                existing.status,
+            )
+            return
         raise FindingNotFoundError(f"Findings not found: {finding_id}")
 
     # Source of truth: frontend case_id stored on the finding at enqueue.
@@ -361,7 +395,7 @@ def process_queued_dicom(
 
         selection = resolve_llm_selection(db, settings=cfg)
         result = _run_findings(pre, settings=cfg, selection=selection)
-        mark_finding_completed(
+        completed = mark_finding_completed(
             db,
             finding_id,
             report=result.report,
@@ -371,6 +405,12 @@ def process_queued_dicom(
             preprocess_image_url=str(image_path),
             provider=result.provider,
         )
+        if completed is None:
+            logger.info(
+                "Skipped complete write finding_id=%s (not processing / already terminal)",
+                finding_id,
+            )
+            return
         _persist_token_usage_best_effort(
             db,
             finding_id=finding_id,

@@ -15,7 +15,8 @@ def test_analyze_route_log_format_omits_case_id() -> None:
 
 
 def test_enqueue_and_complete_logs_omit_case_id_and_paths() -> None:
-    enqueue_src = inspect.getsource(radiology_service.enqueue_dicom_analyze)
+    # Batch path owns enqueue logging after Task 16 (single-file delegates to batch).
+    enqueue_src = inspect.getsource(radiology_service.enqueue_dicom_batch)
     complete_src = inspect.getsource(radiology_service.process_queued_dicom)
     persist_src = inspect.getsource(radiology_service._persist_token_usage_best_effort)
 

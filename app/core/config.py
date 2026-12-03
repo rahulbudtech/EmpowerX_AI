@@ -125,6 +125,26 @@ class Settings(BaseSettings):
     max_dicom_files_per_request: int = Field(default=3, alias="MAX_DICOM_FILES_PER_REQUEST")
     max_dicom_file_size_mb: int = Field(default=10, alias="MAX_DICOM_FILE_SIZE_MB")
 
+    # DICOM scope checks (run on the header, before any pixel decode / LLM call).
+    # Placeholders until Clinical confirms — change via env, no code change.
+    radiology_allowed_modalities: str = Field(
+        default="DX,CR",
+        alias="RADIOLOGY_ALLOWED_MODALITIES",
+        description=(
+            "Comma-separated DICOM Modality codes accepted for analysis "
+            "(DX digital radiography, CR computed radiography). Others fail the job."
+        ),
+    )
+    max_dicom_pixels: int = Field(
+        default=25_000_000,
+        gt=0,
+        alias="MAX_DICOM_PIXELS",
+        description=(
+            "Max Rows x Columns x frames declared in the DICOM header. "
+            "Over this the job fails before decoding (decompression-bomb guard)."
+        ),
+    )
+
     # Per-attempt HTTP timeout for Gemini / Anthropic findings calls.
     # Celery soft/hard limits remain the worker backstop.
     llm_http_timeout_seconds: float = Field(
@@ -240,6 +260,15 @@ class Settings(BaseSettings):
     def is_deployed_env(self) -> bool:
         """True when APP_ENV is staging / uat / production."""
         return (self.app_env or "").strip().lower() in _DEPLOYED_APP_ENVS
+
+    @property
+    def allowed_modalities_set(self) -> frozenset[str]:
+        """Parsed RADIOLOGY_ALLOWED_MODALITIES (upper-case, no blanks)."""
+        return frozenset(
+            code.strip().upper()
+            for code in self.radiology_allowed_modalities.split(",")
+            if code.strip()
+        )
 
     @property
     def cors_origins_list(self) -> list[str]:

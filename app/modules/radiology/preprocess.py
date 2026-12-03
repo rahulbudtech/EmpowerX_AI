@@ -3,6 +3,7 @@ DICOM preprocessing for radiology (phase 1: single-frame grayscale).
 
 Pipeline (per file / bytes):
   1. Read DICOM (pydicom)
+  1b. Header scope checks: modality → single frame → image size (no decode yet)
   2. Decode pixels
   3. Apply RescaleSlope / RescaleIntercept
   4. Apply window/level (DICOM tags, or percentile fallback)
@@ -31,6 +32,7 @@ from PIL import Image
 from pydicom.dataset import Dataset
 from pydicom.misc import is_dicom
 
+from app.core.config import get_settings
 from app.modules.radiology.exposure_quality import assess_exposure_heuristic
 from app.modules.radiology.schemas import (
     PreprocessingInfo,
@@ -46,6 +48,13 @@ from app.modules.radiology.schemas import (
 
 class DicomPreprocessError(Exception):
     """Raised when a DICOM cannot be decoded or converted for LLM use."""
+
+
+class UnsupportedDicomError(DicomPreprocessError):
+    """
+    Valid DICOM, but outside what this service analyses (modality, multi-frame,
+    oversize). Permanent: the service maps it to a non-retried failed job.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -130,16 +139,101 @@ def _ensure_dicom_path(path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Scope checks (header only — run BEFORE pixel decode and any LLM call)
+# ---------------------------------------------------------------------------
+
+
+def _declared_frame_count(ds: Dataset) -> int:
+    """
+    NumberOfFrames from the header. A missing tag means single frame (DICOM
+    default); a present-but-unparseable value is rejected, never guessed.
+    """
+    raw = _safe_str(ds.get("NumberOfFrames"))
+    if raw is None:
+        return 1
+    try:
+        frames = int(raw)
+    except ValueError:
+        frames = 0
+    if frames < 1:
+        raise UnsupportedDicomError(
+            "Invalid NumberOfFrames in DICOM header; cannot confirm single-frame image."
+        )
+    return frames
+
+
+def _declared_dimension(ds: Dataset, tag: str) -> int:
+    try:
+        size = int(ds.get(tag))
+    except (TypeError, ValueError):
+        size = 0
+    if size < 1:
+        raise UnsupportedDicomError(
+            f"Missing or invalid {tag} in DICOM header; cannot determine image size."
+        )
+    return size
+
+
+def validate_modality(ds: Dataset, allowed_modalities: frozenset[str]) -> None:
+    """Task 11: only allow-listed modalities (e.g. DX, CR) reach the LLM."""
+    modality = (_safe_str(ds.get("Modality")) or "").upper()
+    if modality not in allowed_modalities:
+        shown = modality[:16] or "missing"
+        allowed = ", ".join(sorted(allowed_modalities)) or "none configured"
+        raise UnsupportedDicomError(
+            f"Unsupported DICOM modality ({shown}). Allowed modalities: {allowed}."
+        )
+
+
+def validate_single_frame(ds: Dataset) -> None:
+    """Task 12: single-frame only; multi-frame is rejected, never truncated."""
+    frames = _declared_frame_count(ds)
+    if frames > 1:
+        raise UnsupportedDicomError(
+            f"Multi-frame DICOM is not supported (NumberOfFrames={frames}). "
+            "Only single-frame images are analysed."
+        )
+
+
+def validate_image_size(ds: Dataset, max_pixels: int) -> None:
+    """Task 08: declared Rows x Columns x frames must fit the pixel budget."""
+    rows = _declared_dimension(ds, "Rows")
+    columns = _declared_dimension(ds, "Columns")
+    total = rows * columns * _declared_frame_count(ds)
+    if total > max_pixels:
+        raise UnsupportedDicomError(
+            f"DICOM image too large ({rows}x{columns} pixels declared; "
+            f"limit is {max_pixels} pixels). Not decoded."
+        )
+
+
+def validate_dicom_for_inference(
+    ds: Dataset,
+    *,
+    allowed_modalities: frozenset[str],
+    max_pixels: int,
+) -> None:
+    """
+    Cheap header checks, in order: modality → frames → dimensions.
+
+    Raises UnsupportedDicomError. Must run before ``ds.pixel_array`` so an
+    unsupported or oversized file never costs a decode or an LLM call.
+    """
+    validate_modality(ds, allowed_modalities)
+    validate_single_frame(ds)
+    validate_image_size(ds, max_pixels)
+
+
+# ---------------------------------------------------------------------------
 # Pixel pipeline
 # ---------------------------------------------------------------------------
 
 
 def get_pixel_array(ds: Dataset) -> np.ndarray:
     """
-    Decode pixel data to a NumPy array.
+    Decode pixel data to a NumPy array (single-frame grayscale only).
 
-    Multi-frame volumes: first frame only in v1 (DX is usually single-frame).
-    RGB DICOM is rejected for now (grayscale only).
+    Multi-frame stacks and RGB are rejected; frames are never silently dropped.
     """
     try:
         arr = ds.pixel_array
@@ -151,9 +245,12 @@ def get_pixel_array(ds: Dataset) -> np.ndarray:
 
     arr = np.asarray(arr)
 
-    # Multi-frame stack → first frame (not HWC RGB).
+    # Defence in depth: header said single-frame but pixels decode as a stack.
     if arr.ndim == 3 and arr.shape[0] > 1 and arr.shape[-1] not in (3, 4):
-        arr = arr[0]
+        raise UnsupportedDicomError(
+            f"Multi-frame DICOM is not supported ({arr.shape[0]} frames decoded). "
+            "Only single-frame images are analysed."
+        )
 
     if arr.ndim != 2:
         raise DicomPreprocessError(
@@ -397,6 +494,13 @@ def _build_result(
     case_id: str | None,
     use_dicom_window: bool,
 ) -> PreprocessResult:
+    settings = get_settings()
+    # Header-only scope checks first: no decode, no LLM for unsupported files.
+    validate_dicom_for_inference(
+        ds,
+        allowed_modalities=settings.allowed_modalities_set,
+        max_pixels=settings.max_dicom_pixels,
+    )
     image_u8, process_info = preprocess_pixels(ds, use_dicom_window=use_dicom_window)
     metadata = extract_safe_metadata(
         ds,

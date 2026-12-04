@@ -48,6 +48,7 @@ def root() -> dict[str, str]:
     payload: dict[str, str] = {
         "service": "empowerx",
         "health": "/health",
+        "ready": "/ready",
         "radiology_dicom_analyze": "POST /radiology/dicom/analyze (1–3 files, 202 queued)",
         "radiology_findings": "GET /radiology/findings/{id} (poll status)",
     }
